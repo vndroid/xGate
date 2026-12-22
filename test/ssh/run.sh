@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SSH 场景测试：在 Alpine 3.23 上编译 xgate，部署到带 systemd 的 Debian 容器，
+# SSH 场景测试：在 Alpine 3.24 上编译 xgate，部署到带 systemd 的 Debian 容器，
 # 由 xgate 把 2222 转发到 sshd:22，验证连接、吞吐和长连接行为。
 #
 # 在任意 Docker 主机上运行（不会改动宿主机的网络规则）：
@@ -35,7 +35,7 @@ log() { echo "[$(date +%T)] $*"; }
 
 # --- 编译与镜像 -------------------------------------------------------------
 log "build xgate on alpine"
-docker run --rm -v "$ROOT":/src -v xgate-gomod:/go/pkg/mod -w /src -e CGO_ENABLED=0 golang:1.27-alpine3.23 \
+docker run --rm -v "$ROOT":/src -v xgate-gomod:/go/pkg/mod -w /src -e CGO_ENABLED=0 golang:1.27-alpine3.24 \
 	sh -c "echo \"alpine \$(cat /etc/alpine-release), \$(go version)\" && go build -buildvcs=false -trimpath -ldflags '-s -w -X main.version=$VERSION' -o out/xgate ./cmd/xgate && chown -R $(id -u):$(id -g) out"
 file out/xgate 2>/dev/null || true
 log "build debian server image"
@@ -46,7 +46,7 @@ docker network create --subnet $SUBNET $NET >/dev/null
 docker run -d --name $SRV --hostname $SRV --privileged --cgroupns=private \
 	--tmpfs /run --tmpfs /run/lock --network $NET --ip $SRV_IP $IMAGE >/dev/null
 for c in $CLI:$CLI_IP $CLI2:$CLI2_IP; do
-	docker run -d --name "${c%%:*}" --network $NET --ip "${c##*:}" alpine:3.23 sleep infinity >/dev/null
+	docker run -d --name "${c%%:*}" --network $NET --ip "${c##*:}" alpine:3.24 sleep infinity >/dev/null
 	docker exec "${c%%:*}" sh -c "apk add -q openssh-client coreutils && ssh-keygen -q -t ed25519 -N '' -f /root/.ssh/id_ed25519"
 	docker exec "${c%%:*}" cat /root/.ssh/id_ed25519.pub | docker exec -i $SRV sh -c 'cat >> /root/.ssh/authorized_keys'
 done

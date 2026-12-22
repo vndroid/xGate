@@ -34,7 +34,7 @@ concurrency:
 env:
   # The tag to release: the pushed tag, or the one a manual run names.
   TAG: ${{ inputs.tag || github.ref_name }}
-  BUILD_IMAGE: golang:1.27-alpine3.23
+  BUILD_IMAGE: golang:1.27-alpine3.24
   TEST_IMAGE: golang:1.27
   # The checkout's .git belongs to the runner user, so git inside the
   # containers refuses it and VCS stamping fails the build. The version
@@ -181,7 +181,7 @@ jobs:
             exit 1
           fi
           # The same binary must run on glibc and musl.
-          for IMG in debian:stable-slim alpine:3.23; do
+          for IMG in debian:stable-slim alpine:3.24; do
             OUT=$(docker run --rm -v "$PWD/dist":/dist "$IMG" "/dist/$(basename "$BIN")" version)
             echo "${IMG}: ${OUT}"
             if [ "$OUT" != "xgate ${TAG}" ]; then
