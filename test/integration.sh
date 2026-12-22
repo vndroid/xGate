@@ -159,7 +159,8 @@ sleep 1
 check "long-lived tcp connection established" "1" backend_conns $CLI4/32
 udp_probe $SRV4 35353 $CLI4 >/dev/null || true # 只为生成一条 conntrack 记录
 ct_tracked() { # 输出 yes/no：是否存在来自 CLI4、目的端口 35353 的 udp 连接记录
-	if srv conntrack -L -p udp -s $CLI4 --orig-port-dst 35353 2>/dev/null | grep -q .; then echo yes; else echo no; fi
+	# 不要用管道接 grep -q：它匹配到就退出，conntrack 可能收到 SIGPIPE，在 pipefail 下被误判为 no。
+	if [[ -n $(srv conntrack -L -p udp -s $CLI4 --orig-port-dst 35353 2>/dev/null) ]]; then echo yes; else echo no; fi
 }
 check "udp flow tracked before delete" "yes" ct_tracked
 api DELETE "/v1/allowlist/$CLI4%2F32?kill=true" >/dev/null
