@@ -243,9 +243,11 @@ hold_open via $SRV4 $CLI4B 35356
 hold_open direct $SRV4 $CLI4B 8084
 sleep 1
 check "forwarded and direct connection to an open target" "2" backend_conns $CLI4B 8084
-check "kill on an open target" "200" status DELETE "/v1/allowlist/$CLI4B?kill=true"
-check "kill on an open target: forwarded connection reset" "closed" hold_closed via
-check "kill on an open target: direct connection stays" "1" backend_conns $CLI4B 8084
+check "delete without kill" "200" status DELETE "/v1/allowlist/$CLI4B"
+check "delete without kill: connections stay" "2" backend_conns $CLI4B 8084
+check "kill can be requested after the delete" "200" status DELETE "/v1/allowlist/$CLI4B?kill=true"
+check "late kill: forwarded connection reset" "closed" hold_closed via
+check "late kill: direct connection stays" "1" backend_conns $CLI4B 8084
 
 # --- 目标端口由 Docker 发布时，也不能绕过白名单直连 --------------------------
 # Docker 在 prerouting 的 dstnat 优先级把发布的端口转给容器。8083 没有配置在 xgate 里，

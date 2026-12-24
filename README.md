@@ -140,10 +140,10 @@ ssh -N -L 7070:127.0.0.1:7070 user@server
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `POST` | `/v1/allowlist` | 新增或更新 |
-| `DELETE` | `/v1/allowlist/{cidr}` | 删除；加 `?kill=true` 同时[断开已有连接](#删除时断开已有连接killtrue) |
+| `DELETE` | `/v1/allowlist/{cidr}` | 删除；加 `?kill=true` 同时[断开已有连接](#删除时断开已有连接killtrue)，条目已经不存在时也可以用 |
 | `GET` | `/v1/allowlist` | 列出有效条目 |
 | `POST` | `/v1/allowlist:sync` | 立即与内核对账 |
-| `GET` | `/v1/audit?limit=100` | 最近的审计记录（add / update / delete / expire），`limit` 取 1–1000 |
+| `GET` | `/v1/audit?limit=100` | 最近的审计记录（add / update / delete / expire / kill），`limit` 取 1–1000 |
 | `GET` | `/v1/status` | 完整的同步状态，包括最近一次失败的原因（`last_error`） |
 | `GET` | `/healthz` | 最近一次同步成功返回 200，否则返回 503；不需要鉴权，只返回 `status`、`last_success` 和计数，不含错误详情 |
 
@@ -219,6 +219,8 @@ curl -s localhost:7070/healthz
 ```json
 {
   "records": [
+    { "id": 3, "time": "2026-10-04T07:14:20.081Z", "actor": "api@127.0.0.1:56167",
+      "action": "kill", "cidr": "198.51.100.0/24", "detail": "reset_sockets=1 killed_connections=2" },
     { "id": 2, "time": "2026-10-04T07:14:20.057Z", "actor": "api@127.0.0.1:56167",
       "action": "delete", "cidr": "198.51.100.0/24", "detail": "kill=true" },
     { "id": 1, "time": "2026-10-04T07:14:20.004Z", "actor": "kane@127.0.0.1:56161",
@@ -245,7 +247,14 @@ curl -s -H "Authorization: Bearer $(cat /etc/xgate/token)" https://server:7070/v
 
 响应中的 `reset_sockets` 是被重置的 TCP 连接数，`killed_connections` 是被删除的 conntrack 记录数。如果内核没有开启 `CONFIG_INET_DIAG_DESTROY`，第 1 步不会生效：连接只会停止转发，两端不会收到通知，响应里会带上 `warnings`。
 
-变更会先写入 SQLite，然后立即同步到内核。如果同步失败，API 返回 500 并说明"已保存"，后台对账会继续重试。
+**可以重复请求**：条目已经不在白名单里时，带 kill 的请求仍会断开该网段残留的连接，返回 200，其中 `deleted` 为 `null`；既没有条目也没有残留连接时返回 404。以下情况都可以用它补上断开：
+
+- 之前删除时没有带 kill，或者条目是因 TTL 到期而失效的（到期只拦截新连接，不会断开已有连接）；
+- 上一次请求返回了 500，或者控制面中途重启，不确定连接是否已经断开。
+
+请求开始执行后，即使客户端超时断开，xgate 也会把删除、同步和断开连接做完。实际结果记在审计的 `kill` 记录里；`delete` 记录中的 `kill=true` 只表示请求过。
+
+变更会先写入 SQLite，然后立即同步到内核。如果同步失败，API 返回 500 并说明"已保存"，后台对账会继续重试；但这时不会断开已有连接，需要重复带 kill 的请求。
 
 ## 注意事项
 

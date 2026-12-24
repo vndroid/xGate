@@ -51,6 +51,9 @@ const (
 	// maxKillRegions 限制 kill 时需要断开的地址区间数。有连接的区间都要为每条转发、
 	// 每种协议各启动一次 conntrack 子进程，每次都会扫描整张 conntrack 表。
 	maxKillRegions = 256
+	// changeTimeout 是一次变更（写库、同步内核、断开连接）的时间上限，防止子进程卡死时
+	// 一直占着写锁。
+	changeTimeout = 5 * time.Minute
 )
 
 func (s *Server) Handler() http.Handler {
@@ -116,7 +119,11 @@ func (s *Server) serialized(h http.HandlerFunc) http.HandlerFunc {
 			writeErr(w, http.StatusServiceUnavailable, "request cancelled while waiting for other changes")
 			return
 		}
-		h(w, r)
+		// 变更一旦开始就要做完，不随客户端断开而取消。否则客户端超时的时候，nft、ss、
+		// conntrack 会被中途终止，留下"条目已经删除、连接却还在"的状态。
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), changeTimeout)
+		defer cancel()
+		h(w, r.WithContext(ctx))
 	}
 }
 
@@ -267,7 +274,7 @@ func (s *Server) add(w http.ResponseWriter, r *http.Request) {
 		code = http.StatusCreated
 	}
 	resp := map[string]any{"entry": toJSON(e, now)}
-	if !s.syncAfterChange(r.Context(), w, resp) {
+	if !s.syncAfterChange(r.Context(), w, resp, "") {
 		return
 	}
 	writeJSON(w, code, resp)
@@ -301,18 +308,33 @@ func (s *Server) remove(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if !ok {
+	// 带 kill 时，条目不存在也要继续：上次删除可能没带 kill，可能因为同步失败或控制面重启
+	// 没来得及断开连接，条目也可能是到期清理的。重复同一个请求必须能补上这一步。
+	// 没有需要断开的区间（没带 kill，或 p 仍被其它条目完整覆盖）时才直接返回 404。
+	if !ok && len(regions) == 0 {
 		writeErr(w, http.StatusNotFound, p.String()+" is not in the allowlist")
 		return
 	}
-	s.Log.Info("audit", "action", "delete", "actor", who, "cidr", p.String(), "kill", kill)
-
-	resp := map[string]any{"deleted": toJSON(old, now)}
-	if !s.syncAfterChange(r.Context(), w, resp) {
+	resp := map[string]any{"deleted": nil}
+	if ok {
+		s.Log.Info("audit", "action", "delete", "actor", who, "cidr", p.String(), "kill", kill)
+		resp["deleted"] = toJSON(old, now)
+	}
+	hint := ""
+	if kill {
+		hint = "; existing connections were not closed, repeat the request to close them"
+	}
+	if !s.syncAfterChange(r.Context(), w, resp, hint) {
 		return
 	}
 	if kill {
 		res := s.killFlows(r.Context(), p, regions)
+		// 条目不存在，也没有残留的连接：什么都没做，仍然返回 404，网段写错时才能发现。
+		if !ok && res.nothingDone() {
+			writeErr(w, http.StatusNotFound, p.String()+" is not in the allowlist, and it has no connections left to close")
+			return
+		}
+		s.recordKill(r.Context(), who, p, res)
 		resp["reset_sockets"] = res.resetSockets
 		resp["killed_connections"] = res.conntrackEntries
 		if len(res.warnings) > 0 {
@@ -320,7 +342,7 @@ func (s *Server) remove(w http.ResponseWriter, r *http.Request) {
 			s.Log.Warn("connections were not reset, they only stop forwarding", "cidr", p.String(), "warnings", res.warnings)
 		}
 		if len(res.errs) > 0 {
-			resp["error"] = "removed from allowlist, but clearing conntrack failed: " + strings.Join(res.errs, "; ")
+			resp["error"] = "removed from allowlist, but clearing conntrack failed, repeat the request to retry: " + strings.Join(res.errs, "; ")
 			writeJSON(w, http.StatusInternalServerError, resp)
 			return
 		}
@@ -333,6 +355,12 @@ type killResult struct {
 	conntrackEntries int      // 被删除的 conntrack 记录数
 	warnings         []string // 未能主动断开，连接只是不再被转发
 	errs             []string // conntrack 清理失败
+}
+
+func (k killResult) complete() bool { return len(k.warnings)+len(k.errs) == 0 }
+
+func (k killResult) nothingDone() bool {
+	return k.resetSockets+k.conntrackEntries == 0 && k.complete()
 }
 
 // killRegions 返回 p 中不被其它有效条目覆盖的地址区间，也就是删除 p 后需要断开连接的范围。
@@ -405,14 +433,27 @@ func (s *Server) killFlows(ctx context.Context, p netip.Prefix, regions []netip.
 	return res
 }
 
+// recordKill 把断开连接的实际结果写进审计。delete 记录里的 kill=true 只说明请求过，
+// 不代表已经执行。
+func (s *Server) recordKill(ctx context.Context, who string, p netip.Prefix, res killResult) {
+	detail := fmt.Sprintf("reset_sockets=%d killed_connections=%d", res.resetSockets, res.conntrackEntries)
+	if !res.complete() {
+		detail += " incomplete=true"
+	}
+	s.Log.Info("audit", "action", "kill", "actor", who, "cidr", p.String(), "detail", detail)
+	if err := s.Store.RecordAudit(ctx, who, "kill", p, detail, s.now()); err != nil {
+		s.Log.Error("record kill result", "err", err)
+	}
+}
+
 // syncAfterChange 在变更后立即同步内核。失败时写出 500 响应并返回 false；
-// 记录已经持久化，后台对账会继续重试。
-func (s *Server) syncAfterChange(ctx context.Context, w http.ResponseWriter, resp map[string]any) bool {
+// 记录已经持久化，后台对账会继续重试。hint 附在错误信息后面，说明还有什么没做。
+func (s *Server) syncAfterChange(ctx context.Context, w http.ResponseWriter, resp map[string]any, hint string) bool {
 	st, err := s.Rec.Sync(ctx)
 	resp["sync"] = st
 	if err != nil {
 		s.Log.Error("sync after change failed", "err", err)
-		resp["error"] = "change stored, but kernel sync failed (will retry on next reconcile): " + err.Error()
+		resp["error"] = "change stored, but kernel sync failed (will retry on next reconcile): " + err.Error() + hint
 		writeJSON(w, http.StatusInternalServerError, resp)
 		return false
 	}

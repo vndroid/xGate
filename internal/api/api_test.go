@@ -31,14 +31,22 @@ type fakeNFT struct {
 	err     error
 	block   chan struct{} // 非 nil 时 Apply 会阻塞，直到它被关闭
 	entered chan struct{} // 非 nil 时 Apply 开始执行时会发送一个信号
+	linger  time.Duration // Apply 至少执行这么久，期间 ctx 被取消则返回错误
 }
 
-func (f *fakeNFT) Apply(_ context.Context, s string) error {
+func (f *fakeNFT) Apply(ctx context.Context, s string) error {
 	if f.entered != nil {
 		f.entered <- struct{}{}
 	}
 	if f.block != nil {
 		<-f.block
+	}
+	if f.linger > 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(f.linger):
+		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -167,6 +175,12 @@ func (e *env) do(t *testing.T, method, path, body string, hdr ...string) (int, m
 	return resp.StatusCode, out
 }
 
+func (e *env) lastAudit(t *testing.T) map[string]any {
+	t.Helper()
+	_, out := e.do(t, "GET", "/v1/audit?limit=1", "")
+	return out["records"].([]any)[0].(map[string]any)
+}
+
 func TestAddListDelete(t *testing.T) {
 	e := setup(t, "")
 	code, out := e.do(t, "POST", "/v1/allowlist", `{"cidr":"198.51.100.9/24","comment":"office","ttl":"24h"}`, "X-Xgate-Actor", "ops")
@@ -293,6 +307,10 @@ func TestDeleteKillWithoutSocketDestroy(t *testing.T) {
 	if w, _ := out["warnings"].([]any); len(w) != 1 || !strings.Contains(w[0].(string), "not destroyed") {
 		t.Errorf("warnings = %v", out["warnings"])
 	}
+	// 审计要能看出这次没有完全断开。
+	if rec := e.lastAudit(t); rec["action"] != "kill" || !strings.Contains(rec["detail"].(string), "incomplete=true") {
+		t.Errorf("audit = %v, want an incomplete kill", rec)
+	}
 }
 
 func TestDeleteKillUDPOnlySkipsSocketDestroy(t *testing.T) {
@@ -318,6 +336,101 @@ func TestDeleteKillWhenListingFails(t *testing.T) {
 	want := []string{"list 10.0.0.0/24 tcp 35353", "list 10.0.0.0/24 udp 35353", "conntrack 10.0.0.0/24 tcp 35353", "conntrack 10.0.0.0/24 udp 35353"}
 	if calls := e.killer.take(); !slices.Equal(calls, want) {
 		t.Errorf("calls = %q, want %q", calls, want)
+	}
+}
+
+// 条目已经删除（或到期）之后，仍然可以用同一个请求断开残留的连接。
+func TestDeleteKillCanBeRepeated(t *testing.T) {
+	e := setup(t, "")
+	e.do(t, "POST", "/v1/allowlist", `{"cidr":"10.0.0.0/24"}`)
+	e.killer.conns = flowsFrom("10.0.0.5:5000")
+	if code, _ := e.do(t, "DELETE", "/v1/allowlist/10.0.0.0%2F24", ""); code != http.StatusOK {
+		t.Fatalf("delete without kill: %d", code)
+	}
+	if calls := e.killer.take(); len(calls) != 0 {
+		t.Fatalf("delete without kill touched connections: %q", calls)
+	}
+
+	code, out := e.do(t, "DELETE", "/v1/allowlist/10.0.0.0%2F24?kill=true", "", "X-Xgate-Actor", "ops")
+	if deleted, present := out["deleted"]; code != http.StatusOK || !present || deleted != nil || out["reset_sockets"].(float64) != 1 {
+		t.Fatalf("kill after delete: %d %v", code, out)
+	}
+	rec := e.lastAudit(t)
+	if rec["action"] != "kill" || rec["detail"] != "reset_sockets=1 killed_connections=1" || !strings.HasPrefix(rec["actor"].(string), "ops@") {
+		t.Errorf("audit = %v", rec)
+	}
+
+	// 没有残留连接时什么都没做，仍是 404，也不写审计。
+	if code, out := e.do(t, "DELETE", "/v1/allowlist/10.0.0.0%2F24?kill=true", ""); code != http.StatusNotFound {
+		t.Errorf("nothing left to close: %d %v, want 404", code, out)
+	}
+	if again := e.lastAudit(t); again["id"] != rec["id"] {
+		t.Errorf("no-op kill was audited: %v", again)
+	}
+
+	// 不是条目、但仍被其它条目覆盖的地址：不能断开，返回 404。
+	e.do(t, "POST", "/v1/allowlist", `{"cidr":"10.0.0.0/24"}`)
+	e.killer.conns = flowsFrom("10.0.0.5:5000")
+	e.killer.take()
+	if code, _ := e.do(t, "DELETE", "/v1/allowlist/10.0.0.5?kill=true", ""); code != http.StatusNotFound {
+		t.Errorf("covered address: %d, want 404", code)
+	}
+	if calls := e.killer.take(); len(calls) != 0 {
+		t.Errorf("connections of an allowed address were touched: %q", calls)
+	}
+}
+
+func TestDeleteKillAfterSyncFailure(t *testing.T) {
+	e := setup(t, "")
+	e.do(t, "POST", "/v1/allowlist", `{"cidr":"10.0.0.0/24"}`)
+	e.killer.conns = flowsFrom("10.0.0.5:5000")
+	e.nft.err = errors.New("nft unavailable")
+	// 内核里还是旧白名单，这时断开没有意义（客户端会立刻重连），要明确告诉调用方重试。
+	code, out := e.do(t, "DELETE", "/v1/allowlist/10.0.0.0%2F24?kill=true", "")
+	if code != http.StatusInternalServerError || !strings.Contains(out["error"].(string), "repeat the request") {
+		t.Fatalf("delete while nft fails: %d %v", code, out)
+	}
+	if calls := e.killer.take(); len(calls) != 0 {
+		t.Fatalf("connections closed before the kernel was in sync: %q", calls)
+	}
+	e.nft.err = nil
+	if code, out := e.do(t, "DELETE", "/v1/allowlist/10.0.0.0%2F24?kill=true", ""); code != http.StatusOK || out["reset_sockets"].(float64) != 1 {
+		t.Errorf("retry: %d %v", code, out)
+	}
+}
+
+// 客户端中途断开后，已经开始的变更必须做完，包括断开连接。
+func TestChangeSurvivesClientDisconnect(t *testing.T) {
+	e := setup(t, "")
+	e.do(t, "POST", "/v1/allowlist", `{"cidr":"10.0.0.0/24"}`)
+	e.killer.conns = flowsFrom("10.0.0.5:5000")
+	e.nft.entered, e.nft.linger = make(chan struct{}, 1), 300*time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	gone := make(chan struct{})
+	go func() {
+		defer close(gone)
+		req, _ := http.NewRequestWithContext(ctx, "DELETE", e.srv.URL+"/v1/allowlist/10.0.0.0%2F24?kill=true", nil)
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			_ = resp.Body.Close()
+			t.Error("request finished before the client disconnected")
+		}
+	}()
+	<-e.nft.entered // 条目已经删除，正在同步内核
+	cancel()
+	<-gone
+
+	var rec map[string]any
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if rec = e.lastAudit(t); rec["action"] == "kill" {
+			break
+		}
+	}
+	if rec["action"] != "kill" || rec["detail"] != "reset_sockets=1 killed_connections=1" {
+		t.Errorf("last audit = %v, want the finished kill", rec)
+	}
+	if st := e.srvHandler.Rec.Status(); !st.OK() {
+		t.Errorf("sync was cancelled together with the client: %+v", st)
 	}
 }
 

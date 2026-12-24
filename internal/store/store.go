@@ -32,7 +32,7 @@ type AuditRecord struct {
 	ID     int64     `json:"id"`
 	Time   time.Time `json:"time"`
 	Actor  string    `json:"actor"`
-	Action string    `json:"action"` // add / update / delete / expire
+	Action string    `json:"action"` // add / update / delete / expire / kill
 	CIDR   string    `json:"cidr"`
 	Detail string    `json:"detail,omitempty"`
 }
@@ -229,6 +229,11 @@ func (s *Store) IsActive(ctx context.Context, p netip.Prefix, now time.Time) (bo
 	return n > 0, err
 }
 
+// RecordAudit 写一条不涉及白名单变更的审计记录，例如断开连接的结果。
+func (s *Store) RecordAudit(ctx context.Context, actor, action string, p netip.Prefix, detail string, now time.Time) error {
+	return audit(ctx, s.db, now, actor, action, p, detail)
+}
+
 // PruneAudit 删除早于 before 的审计记录，返回删除条数。
 func (s *Store) PruneAudit(ctx context.Context, before time.Time) (int64, error) {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM audit WHERE ts < ?`, ms(before))
@@ -300,8 +305,12 @@ func scan(r scanner) (Entry, error) {
 	return e, nil
 }
 
-func audit(ctx context.Context, tx *sql.Tx, now time.Time, actor, action string, p netip.Prefix, detail string) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO audit (ts, actor, action, cidr, detail) VALUES (?, ?, ?, ?, ?)`,
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func audit(ctx context.Context, x execer, now time.Time, actor, action string, p netip.Prefix, detail string) error {
+	_, err := x.ExecContext(ctx, `INSERT INTO audit (ts, actor, action, cidr, detail) VALUES (?, ?, ?, ?, ?)`,
 		ms(now), actor, action, p.String(), detail)
 	return err
 }
