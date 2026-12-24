@@ -41,6 +41,10 @@ table inet xgate {
 			2001:db8::/32 timeout 1s
 		}
 	}
+	chain guard {
+		type filter hook prerouting priority dstnat - 10; policy accept;
+		meta l4proto { tcp, udp } th dport 8080 iifname != "lo" ct direction original fib daddr type local drop
+	}
 	chain prerouting {
 		type nat hook prerouting priority dstnat; policy accept;
 		ip saddr @allow_v4 meta l4proto { tcp, udp } th dport 35353 redirect to :8080 comment "default"
@@ -68,5 +72,14 @@ func TestRenderEmptySets(t *testing.T) {
 	want := "\tset allow_v4 {\n\t\ttype ipv4_addr; flags interval, timeout;\n\t}\n"
 	if !strings.Contains(got, want) {
 		t.Errorf("empty set not rendered as expected:\n%s", got)
+	}
+}
+
+// 没有受保护的目标端口时不需要 guard 链。
+func TestRenderNoGuardWithoutProtection(t *testing.T) {
+	no := false
+	rs := Ruleset{Table: "xgate", Forwards: []config.Forward{{Name: "a", ListenPort: 1, TargetPort: 2, Protocols: []string{"tcp"}, ProtectTarget: &no}}}
+	if got := rs.Render(nil, time.Now()); strings.Contains(got, "guard") || strings.Contains(got, "fib") {
+		t.Errorf("unexpected guard chain:\n%s", got)
 	}
 }

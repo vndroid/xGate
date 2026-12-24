@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
@@ -72,6 +73,7 @@ func (r Ruleset) Render(items []cidr.Item, now time.Time) string {
 	fmt.Fprintf(&b, "table inet %s {\n", t)
 	writeSet(&b, "allow_v4", "ipv4_addr", v4)
 	writeSet(&b, "allow_v6", "ipv6_addr", v6)
+	r.writeGuard(&b)
 
 	b.WriteString("\tchain prerouting {\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n")
 	for _, f := range r.Forwards {
@@ -95,6 +97,28 @@ func (r Ruleset) Render(items []cidr.Item, now time.Time) string {
 	}
 	b.WriteString("\t}\n}\n")
 	return b.String()
+}
+
+// writeGuard 在所有 DNAT 之前丢弃从外部直连受保护目标端口的流量。
+//
+// 只靠 input 链不够：目标端口如果由 Docker 发布（docker run -p），Docker 会在 prerouting
+// 的 dstnat 优先级把直连流量转给容器，之后走 forward 链，不再经过 input。
+//   - ct direction original：只拦外部发起的连接。容器经本机 NAT 访问外网时，源端口可能
+//     恰好等于目标端口，它的回包不能丢。没有 conntrack 信息的包不匹配这条规则，它们也
+//     无法被 DNAT，会照常进入 input 链处理。
+//   - fib daddr type local：只拦目的地址是本机的包，途经本机访问其它主机的流量不受影响。
+func (r Ruleset) writeGuard(b *strings.Builder) {
+	if !slices.ContainsFunc(r.Forwards, config.Forward.Protected) {
+		return
+	}
+	b.WriteString("\tchain guard {\n\t\ttype filter hook prerouting priority dstnat - 10; policy accept;\n")
+	for _, f := range r.Forwards {
+		if f.Protected() {
+			fmt.Fprintf(b, "\t\tmeta l4proto %s th dport %d iifname != \"lo\" ct direction original fib daddr type local drop\n",
+				protoExpr(f.Protocols), f.TargetPort)
+		}
+	}
+	b.WriteString("\t}\n")
 }
 
 func writeSet(b *strings.Builder, name, typ string, elems []string) {

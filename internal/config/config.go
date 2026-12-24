@@ -97,7 +97,7 @@ type Forward struct {
 	TargetPort uint16   `yaml:"target_port"`
 	Protocols  []string `yaml:"protocols"`
 	// ProtectTarget 为 true 时丢弃从外部直接访问 target_port 的流量，
-	// 只放行经过 redirect 的连接和来自 lo 的连接。
+	// 只放行经过 redirect 的连接和来自 lo 的连接；target_port 由 Docker 发布时同样有效。
 	ProtectTarget *bool `yaml:"protect_target"`
 }
 

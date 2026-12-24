@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xgate 端到端测试：在两个 network namespace 之间验证真实的内核转发行为。
+# xgate 端到端测试：用 network namespace 验证真实的内核转发行为。
 #
 # 需要 Linux（内核 ≥ 5.2）、root，以及 nft、conntrack、socat、curl。
 # 用法：sudo test/integration.sh [path/to/xgate]
@@ -8,9 +8,10 @@
 #   bash -c 'apt-get update -qq && apt-get install -y -qq nftables conntrack socat curl iproute2 >/dev/null && test/integration.sh'
 set -euo pipefail
 
-SRV=xg-srv CLI=xg-cli
+SRV=xg-srv CLI=xg-cli CTR=xg-ctr
 SRV4=10.99.0.1 CLI4=10.99.0.2 CLI4B=10.99.0.3
 SRV6=fd99::1 CLI6=fd99::2
+CTR4=10.98.0.2 CTR6=fd98::2
 API=http://127.0.0.1:7070
 
 [[ $EUID -eq 0 ]] || { echo "must run as root" >&2; exit 1; }
@@ -31,15 +32,19 @@ cleanup() {
 	set +e
 	for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done
 	[[ -n ${XGATE_PID:-} ]] && kill "$XGATE_PID" 2>/dev/null
+	# 还没断开的长连接不在 PIDS 里，按 namespace 结束它们，不用等到各自超时。
+	for ns in $SRV $CLI $CTR; do ip netns pids "$ns" 2>/dev/null | xargs -r kill 2>/dev/null; done
 	wait 2>/dev/null
 	ip netns del $SRV 2>/dev/null
 	ip netns del $CLI 2>/dev/null
+	ip netns del $CTR 2>/dev/null
 	rm -rf "$WORK"
 }
 trap cleanup EXIT
 
 srv() { ip netns exec $SRV "$@"; }
 cli() { ip netns exec $CLI "$@"; }
+ctr() { ip netns exec $CTR "$@"; }
 
 # --- 网络拓扑 ---------------------------------------------------------------
 ip netns add $SRV
@@ -54,6 +59,21 @@ cli ip addr add $CLI4B/24 dev xg-veth-c
 cli ip addr add $CLI6/64 dev xg-veth-c nodad
 srv ip link set xg-veth-s up
 cli ip link set xg-veth-c up
+# 第三个 namespace 扮演 srv 上的一个容器：srv 为它做转发，也就是一台 Docker 宿主机。
+ip netns add $CTR
+ip link add xg-veth-b netns $SRV type veth peer name xg-veth-k netns $CTR
+ctr ip link set lo up
+srv ip addr add 10.98.0.1/24 dev xg-veth-b
+srv ip addr add fd98::1/64 dev xg-veth-b nodad
+ctr ip addr add $CTR4/24 dev xg-veth-k
+ctr ip addr add $CTR6/64 dev xg-veth-k nodad
+srv ip link set xg-veth-b up
+ctr ip link set xg-veth-k up
+srv sh -c 'echo 1 >/proc/sys/net/ipv4/ip_forward; echo 1 >/proc/sys/net/ipv6/conf/all/forwarding'
+cli ip route add default via $SRV4
+cli ip -6 route add default via $SRV6
+ctr ip route add default via 10.98.0.1
+ctr ip -6 route add default via fd98::1
 
 # --- 后端服务（监听 8080，双栈）---------------------------------------------
 srv socat TCP6-LISTEN:8080,ipv6only=0,reuseaddr,fork SYSTEM:'echo tcp-ok' &
@@ -62,6 +82,17 @@ srv socat UDP6-RECVFROM:8080,ipv6only=0,reuseaddr,fork SYSTEM:'echo udp-ok' &
 PIDS+=($!)
 # 长连接后端（8081）：接受连接后保持空闲，用来验证删除时主动断开。
 srv socat TCP6-LISTEN:8081,ipv6only=0,reuseaddr,fork SYSTEM:'sleep 120' &
+PIDS+=($!)
+# 8082 由"Docker"发布给容器：宿主机上的监听相当于 docker-proxy，容器本身监听 80。
+srv socat TCP6-LISTEN:8082,ipv6only=0,reuseaddr,fork SYSTEM:'echo proxy-ok' &
+PIDS+=($!)
+for port in 80 8082; do
+	ctr socat TCP6-LISTEN:$port,ipv6only=0,reuseaddr,fork SYSTEM:'echo ctr-ok' &
+	PIDS+=($!)
+done
+ctr socat UDP6-RECVFROM:80,ipv6only=0,reuseaddr,fork SYSTEM:'echo ctr-ok' &
+PIDS+=($!)
+cli socat TCP-LISTEN:9000,reuseaddr,fork SYSTEM:'echo peer-ok' &
 PIDS+=($!)
 
 # --- xgate ------------------------------------------------------------------
@@ -72,6 +103,7 @@ reconcile_interval: 2s
 forwards:
   - {name: default, listen_port: 35353, target_port: 8080, protocols: [tcp, udp]}
   - {name: hold, listen_port: 35354, target_port: 8081, protocols: [tcp]}
+  - {name: docker, listen_port: 35355, target_port: 8082, protocols: [tcp, udp]}
 EOF
 
 start_xgate() {
@@ -178,6 +210,33 @@ check "ipv6 delete with kill: backend socket closed" "0" backend_conns $CLI6/128
 
 audit_deletes() { api GET "/v1/audit?limit=100" | grep -c '"action": "delete"'; }
 check "audit log recorded the deletes" "2" audit_deletes
+
+# --- 目标端口由 Docker 发布时，也不能绕过白名单直连 --------------------------
+# Docker 在 prerouting 的 dstnat 优先级把发布的端口转给容器。8083 没有配置在 xgate 里，
+# 用来确认模拟有效；容器访问外网时做 masquerade。
+srv nft -f - <<EOF
+table inet xg_docker {
+	chain prerouting {
+		type nat hook prerouting priority dstnat; policy accept;
+		fib daddr type local meta l4proto { tcp, udp } th dport { 8082, 8083 } dnat ip to $CTR4:80
+		fib daddr type local meta l4proto { tcp, udp } th dport { 8082, 8083 } dnat ip6 to [$CTR6]:80
+	}
+	chain postrouting {
+		type nat hook postrouting priority srcnat; policy accept;
+		ip saddr $CTR4 oifname "xg-veth-s" masquerade
+	}
+}
+EOF
+# 容器访问外网，源端口恰好等于一个受保护的目标端口（8081）：回包不能被当成直连拦掉。
+ctr_out() { ctr timeout 3 socat -T2 - "TCP:$CLI4:9000,bind=:8081,connect-timeout=2" </dev/null 2>/dev/null; }
+api POST /v1/allowlist "{\"cidr\":\"$CLI4\"}" >/dev/null
+check "docker: published port outside xgate is reachable" "ctr-ok" tcp_probe $SRV4 8083 $CLI4B
+check "docker: direct tcp to the target port blocked" "" tcp_probe $SRV4 8082 $CLI4B
+check "docker: direct udp to the target port blocked" "" udp_probe $SRV4 8082 $CLI4B
+check "docker: direct ipv6 tcp to the target port blocked" "" tcp_probe "[$SRV6]" 8082 "[$CLI6]"
+check "docker: allowlisted client is forwarded" "proxy-ok" tcp_probe $SRV4 35355 $CLI4
+check "docker: same port on another host is not affected" "ctr-ok" tcp_probe $CTR4 8082 $CLI4B
+check "docker: container can connect out from a target port number" "peer-ok" ctr_out
 
 echo
 echo "passed: $PASS, failed: $FAIL"

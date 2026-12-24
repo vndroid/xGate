@@ -12,6 +12,11 @@ table inet xgate {
 	set allow_v6 {
 		type ipv6_addr; flags interval, timeout;
 	}
+	# 赶在 Docker 等工具的 DNAT 之前拦截，否则 docker run -p 发布的目标端口可以被直连。
+	chain guard {
+		type filter hook prerouting priority dstnat - 10; policy accept;
+		meta l4proto { tcp, udp } th dport 8080 iifname != "lo" ct direction original fib daddr type local drop
+	}
 	chain prerouting {
 		type nat hook prerouting priority dstnat; policy accept;
 		ip saddr @allow_v4 meta l4proto { tcp, udp } th dport 35353 redirect to :8080 comment "default"

@@ -26,7 +26,7 @@
 
 - `CGO_ENABLED=0` 编译出的是完全静态的二进制，不依赖 libc：在 Alpine（musl）上编译，可以直接在 Debian/Ubuntu/RHEL 等 glibc 发行版上运行，反过来也一样。SQLite 用的是纯 Go 驱动 `modernc.org/sqlite`。
 - 发行版本身没有限制，真正的运行时依赖只有两个：
-  - **内核** ≥ 5.2，并启用 nf_tables、nft_nat/nft_redir、nf_conntrack；
+  - **内核** ≥ 5.2，并启用 nf_tables、nft_nat/nft_redir、nf_conntrack，以及 `protect_target` 用到的 nft_fib_inet；主流发行版的内核都自带。精简内核可以先用 `xgate render -config … | nft -c -f -` 检查，这条命令只做校验，不会改动规则；
   - **用户态命令** `nft`，以及删除时带 `?kill=true` 才会用到的 `conntrack`（≥ 1.4.5）和 `ss`。
 - 支持 amd64、arm64 等 Go 支持的架构，交叉编译即可，例如 `GOARCH=arm64`。
 - `deploy/xgate.service` 适用于 systemd 发行版；Alpine 等使用 OpenRC 的系统需要自己编写服务脚本，启动命令同样是 `xgate serve -config …`。
@@ -83,13 +83,22 @@ forwards:
 | `listen_port` | 客户端连接的端口。不在白名单内的来源发到这个端口的流量会被丢弃 |
 | `target_port` | 本机后端端口。不能与 `listen_port` 相同 |
 | `protocols` | `tcp`、`udp` 或两者都选 |
-| `protect_target` | 开启时只放行经过 redirect 的连接和来自 `lo` 的连接，外部无法绕过白名单直连后端 |
+| `protect_target` | 开启时只放行经过 redirect 的连接和来自 `lo` 的连接，外部无法绕过白名单直连后端；后端端口由 Docker 发布时同样有效（见[后端运行在 Docker 中](#后端运行在-docker-中)） |
 
 > **注意**：`protect_target` 开启时，外部直连 `target_port` 的流量会被丢弃。上例中所有人都只能通过 2222 端口、并且来源在白名单内才能 SSH 登录，**直连 22 端口不再可用**。在远程服务器上首次启用前，请确认自己的 IP 已经在白名单里，或者先把 `protect_target` 设为 `false`，避免把自己锁在服务器外面。
 
 启动时会校验：同一协议的监听端口不能重复；一条规则的监听端口不能是另一条规则受保护的目标端口。
 
 修改配置后执行 `systemctl restart xgate` 即可生效。重启只影响控制面，新规则在一个 nft 事务里原子替换旧规则，已有连接不会中断。改之前可以先用 `xgate render -config /etc/xgate/config.yaml` 看一下会生成哪些规则。
+
+### 后端运行在 Docker 中
+
+`docker run -p 8080:80` 发布的端口可以直接作为 `target_port`。外部对它的直连由 Docker 转给容器，不经过本机的 input 链，所以 `protect_target` 会在 Docker 处理之前就把直连拦下。需要注意：
+
+- 转发依赖 Docker 默认开启的 userland proxy。如果在 `daemon.json` 里关闭了它（`"userland-proxy": false`），经 `listen_port` 的连接不通。
+- 经 xgate 转发时，容器看到的来源是网桥网关（如 `172.17.0.1`），不是真实客户端 IP。需要真实 IP 时，让容器使用 `--network host`。
+- 其它容器通过宿主机地址访问 `target_port` 也属于直连，会被拦下。容器之间请使用同一个 Docker 网络，直接访问对方的容器端口。
+- Docker 28 之前的版本允许同一局域网内的机器把路由指向宿主机，直接访问容器自己的 IP 和端口。这不经过 `target_port`，xgate 拦不住，请升级 Docker。
 
 ### 其它配置
 
