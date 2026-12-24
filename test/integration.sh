@@ -243,6 +243,7 @@ hold_open via $SRV4 $CLI4B 35356
 hold_open direct $SRV4 $CLI4B 8084
 sleep 1
 check "forwarded and direct connection to an open target" "2" backend_conns $CLI4B 8084
+check "invalid kill value rejected" "400" status DELETE "/v1/allowlist/$CLI4B?kill=yes"
 check "delete without kill" "200" status DELETE "/v1/allowlist/$CLI4B"
 check "delete without kill: connections stay" "2" backend_conns $CLI4B 8084
 check "kill can be requested after the delete" "200" status DELETE "/v1/allowlist/$CLI4B?kill=true"

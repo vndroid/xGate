@@ -434,6 +434,29 @@ func TestChangeSurvivesClientDisconnect(t *testing.T) {
 	}
 }
 
+func TestKillParam(t *testing.T) {
+	e := setup(t, "")
+	e.do(t, "POST", "/v1/allowlist", `{"cidr":"10.0.0.0/24"}`)
+	for _, q := range []string{"kill=yes", "kill=on", "kill=", "kill", "kill=tru", "kill=true;x=1", "kill=%zz"} {
+		if code, out := e.do(t, "DELETE", "/v1/allowlist/10.0.0.0%2F24?"+q, ""); code != http.StatusBadRequest {
+			t.Errorf("?%s: %d %v, want 400", q, code, out)
+		}
+	}
+	if _, out := e.do(t, "GET", "/v1/allowlist", ""); len(out["entries"].([]any)) != 1 {
+		t.Fatalf("a rejected request must not delete the entry: %v", out)
+	}
+	for q, wantKill := range map[string]bool{"kill=true": true, "kill=1": true, "kill=false": false, "kill=0": false, "": false} {
+		e.do(t, "POST", "/v1/allowlist", `{"cidr":"10.0.0.0/24"}`)
+		e.killer.take()
+		if code, out := e.do(t, "DELETE", "/v1/allowlist/10.0.0.0%2F24?"+q, ""); code != http.StatusOK {
+			t.Errorf("?%s: %d %v, want 200", q, code, out)
+		}
+		if killed := len(e.killer.take()) > 0; killed != wantKill {
+			t.Errorf("?%s: killed = %v, want %v", q, killed, wantKill)
+		}
+	}
+}
+
 func TestAuth(t *testing.T) {
 	e := setup(t, "s3cret")
 	if code, _ := e.do(t, "GET", "/v1/allowlist", ""); code != http.StatusUnauthorized {

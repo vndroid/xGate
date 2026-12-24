@@ -247,6 +247,8 @@ curl -s -H "Authorization: Bearer $(cat /etc/xgate/token)" https://server:7070/v
 
 响应中的 `reset_sockets` 是被重置的 TCP 连接数，`killed_connections` 是被删除的 conntrack 记录数。如果内核没有开启 `CONFIG_INET_DIAG_DESTROY`，第 1 步不会生效：连接只会停止转发，两端不会收到通知，响应里会带上 `warnings`。
 
+`kill` 只接受 `true`、`false`、`1`、`0` 等布尔值，其它写法返回 400，不会删除条目。
+
 **可以重复请求**：条目已经不在白名单里时，带 kill 的请求仍会断开该网段残留的连接，返回 200，其中 `deleted` 为 `null`；既没有条目也没有残留连接时返回 404。以下情况都可以用它补上断开：
 
 - 之前删除时没有带 kill，或者条目是因 TTL 到期而失效的（到期只拦截新连接，不会断开已有连接）；

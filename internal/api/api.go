@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -286,7 +287,11 @@ func (s *Server) remove(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	kill, _ := strconv.ParseBool(r.URL.Query().Get("kill"))
+	kill, err := killParam(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	who := actor(r)
 	now := s.now()
 	// 删除之前先算出需要断开的地址区间，超过上限就直接拒绝，不做任何改动。
@@ -348,6 +353,22 @@ func (s *Server) remove(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// killParam 解析 kill 参数。写错的值必须报错：如果当成 false，调用方会以为连接已经断开。
+func killParam(r *http.Request) (bool, error) {
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return false, fmt.Errorf("invalid query string: %w", err)
+	}
+	if !q.Has("kill") {
+		return false, nil
+	}
+	kill, err := strconv.ParseBool(q.Get("kill"))
+	if err != nil {
+		return false, fmt.Errorf("kill must be true or false, got %q", q.Get("kill"))
+	}
+	return kill, nil
 }
 
 type killResult struct {
