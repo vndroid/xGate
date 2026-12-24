@@ -12,15 +12,25 @@ import (
 	"fmt"
 	"net/netip"
 	"os/exec"
-	"strconv"
+	"slices"
 	"strings"
 )
 
-// Destroyer 销毁本机上源端口为 localPort、对端地址在 peer 内的 TCP socket。
+// Conn 是后端上的一条 TCP 连接，两个地址都是后端 socket 看到的（地址转换之后的）地址。
+type Conn struct {
+	Local netip.AddrPort
+	Peer  netip.AddrPort
+}
+
+// Destroyer 销毁本机上指定的 TCP socket。
+//
+// 必须逐条给出连接，不能按网段匹配：监听 socket 的对端是 0.0.0.0 或 ::，会被 /0 这样的
+// 网段匹配到，销毁它等于让后端下线；按网段还会误伤本机访问后端的连接、不经 xgate 的直连，
+// 以及 ::/0 下以 IPv4-mapped 地址出现的 IPv4 连接。
 type Destroyer interface {
 	// Destroy 返回被销毁的 socket 数。内核不支持 SOCK_DESTROY
 	// （未开启 CONFIG_INET_DIAG_DESTROY）时，socket 会残留，此时返回错误。
-	Destroy(ctx context.Context, peer netip.Prefix, localPort uint16) (int, error)
+	Destroy(ctx context.Context, conns []Conn) (int, error)
 }
 
 // CmdDestroyer 调用 iproute2 的 ss。
@@ -28,41 +38,75 @@ type CmdDestroyer struct {
 	Binary string
 }
 
-func (c CmdDestroyer) Destroy(ctx context.Context, peer netip.Prefix, localPort uint16) (int, error) {
-	out, err := c.run(ctx, true, peer, localPort)
-	if err != nil {
-		return 0, err
+// maxPeersPerRun 是一次 ss 调用中的对端数。内核里过滤程序的长度上限是 64 KiB，
+// 每个 IPv6 对端占 36 字节。
+const maxPeersPerRun = 500
+
+func (c CmdDestroyer) Destroy(ctx context.Context, conns []Conn) (int, error) {
+	killed, left := 0, 0
+	for _, batch := range batches(conns, maxPeersPerRun) {
+		out, err := c.run(ctx, true, batch)
+		if err != nil {
+			return killed, err
+		}
+		killed += countLines(out)
+		// ss -K 在内核不支持时不会报错，只是什么也不做，所以再查一次确认。
+		if out, err = c.run(ctx, false, batch); err != nil {
+			return killed, err
+		}
+		left += countLines(out)
 	}
-	killed := countLines(out)
-	// ss -K 在内核不支持时不会报错，只是什么也不做，所以再查一次确认。
-	out, err = c.run(ctx, false, peer, localPort)
-	if err != nil {
-		return killed, err
-	}
-	if left := countLines(out); left > 0 {
-		return killed, fmt.Errorf("%d tcp sockets from %s on port %d were not destroyed (kernel without CONFIG_INET_DIAG_DESTROY?)", left, peer, localPort)
+	if left > 0 {
+		return killed, fmt.Errorf("%d tcp sockets were not destroyed (kernel without CONFIG_INET_DIAG_DESTROY?)", left)
 	}
 	return killed, nil
 }
 
-func (c CmdDestroyer) run(ctx context.Context, kill bool, peer netip.Prefix, localPort uint16) ([]byte, error) {
-	args := Args(kill, peer, localPort)
-	cmd := exec.CommandContext(ctx, c.Binary, args...)
+// batches 把连接按本地地址分组，每组最多 size 条，这样一次调用只需要写一个本地地址。
+func batches(conns []Conn, size int) [][]Conn {
+	sorted := slices.Clone(conns)
+	slices.SortFunc(sorted, func(a, b Conn) int {
+		if c := a.Local.Compare(b.Local); c != 0 {
+			return c
+		}
+		return a.Peer.Compare(b.Peer)
+	})
+	var out [][]Conn
+	for _, conn := range slices.Compact(sorted) {
+		if n := len(out); n > 0 && len(out[n-1]) < size && out[n-1][0].Local == conn.Local {
+			out[n-1] = append(out[n-1], conn)
+		} else {
+			out = append(out, []Conn{conn})
+		}
+	}
+	return out
+}
+
+func (c CmdDestroyer) run(ctx context.Context, kill bool, batch []Conn) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, c.Binary, Args(kill, batch)...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("%s %s: %w: %s", c.Binary, strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("%s (%d sockets on %s): %w: %s", c.Binary, len(batch), batch[0].Local, err, strings.TrimSpace(stderr.String()))
 	}
 	return stdout.Bytes(), nil
 }
 
-// Args 返回 ss 的命令行参数。TIME_WAIT 的 socket 已经没有连接可断，不在范围内。
-func Args(kill bool, peer netip.Prefix, localPort uint16) []string {
+// Args 返回 ss 的命令行参数。batch 不能为空，且本地地址都相同。
+// TIME_WAIT 的 socket 已经没有连接可断；排除监听 socket 只是再加一道保险。
+func Args(kill bool, batch []Conn) []string {
 	args := []string{"-H", "-t", "-n"}
 	if kill {
 		args = append(args, "-K")
 	}
-	return append(args, "exclude", "time-wait", "dst", peer.String(), "sport", "=", ":"+strconv.Itoa(int(localPort)))
+	args = append(args, "exclude", "time-wait", "exclude", "listening", "src", batch[0].Local.String(), "and", "(")
+	for i, conn := range batch {
+		if i > 0 {
+			args = append(args, "or")
+		}
+		args = append(args, "dst", conn.Peer.String())
+	}
+	return append(args, ")")
 }
 
 func countLines(b []byte) int {

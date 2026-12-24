@@ -83,6 +83,8 @@ PIDS+=($!)
 # 长连接后端（8081）：接受连接后保持空闲，用来验证删除时主动断开。
 srv socat TCP6-LISTEN:8081,ipv6only=0,reuseaddr,fork SYSTEM:'sleep 120' &
 PIDS+=($!)
+srv socat TCP6-LISTEN:8084,ipv6only=0,reuseaddr,fork SYSTEM:'sleep 120' &
+PIDS+=($!)
 # 8082 由"Docker"发布给容器：宿主机上的监听相当于 docker-proxy，容器本身监听 80。
 srv socat TCP6-LISTEN:8082,ipv6only=0,reuseaddr,fork SYSTEM:'echo proxy-ok' &
 PIDS+=($!)
@@ -104,6 +106,7 @@ forwards:
   - {name: default, listen_port: 35353, target_port: 8080, protocols: [tcp, udp]}
   - {name: hold, listen_port: 35354, target_port: 8081, protocols: [tcp]}
   - {name: docker, listen_port: 35355, target_port: 8082, protocols: [tcp, udp]}
+  - {name: open, listen_port: 35356, target_port: 8084, protocols: [tcp], protect_target: false}
 EOF
 
 start_xgate() {
@@ -176,15 +179,15 @@ start_xgate
 check "control plane restarted: allowlist restored" "tcp-ok" tcp_probe $SRV4 35353 $CLI4
 
 # 删除时带 kill：空闲的长连接两端都应立即断开，而不只是不再转发。
-hold_open() { # hold_open <名字> <服务端地址> <源地址>：后台打开一条空闲的长连接
-	( rc=0; cli timeout 60 socat -u "TCP:$2:35354,bind=$3" - >/dev/null 2>&1 || rc=$?; echo $rc >"$WORK/$1.rc" ) &
+hold_open() { # hold_open <名字> <服务端地址> <源地址> [端口]：后台打开一条空闲的长连接
+	( rc=0; cli timeout 60 socat -u "TCP:$2:${4:-35354},bind=$3" - >/dev/null 2>&1 || rc=$?; echo $rc >"$WORK/$1.rc" ) &
 }
 hold_closed() { # 3 秒内客户端是否已经断开
 	for _ in $(seq 30); do [[ -f $WORK/$1.rc ]] && { echo closed; return; }; sleep 0.1; done
 	echo open
 }
 # 地址必须带前缀长度：ss 会把裸 IPv6 地址末尾的 ":2" 当成端口。
-backend_conns() { srv ss -Htn state established dst "$1" "( sport = :8081 )" | grep -c . || true; }
+backend_conns() { srv ss -Htn state established dst "$1" "( sport = :${2:-8081} )" | grep -c . || true; }
 
 hold_open hold4 $SRV4 $CLI4
 sleep 1
@@ -210,6 +213,39 @@ check "ipv6 delete with kill: backend socket closed" "0" backend_conns $CLI6/128
 
 audit_deletes() { api GET "/v1/audit?limit=100" | grep -c '"action": "delete"'; }
 check "audit log recorded the deletes" "2" audit_deletes
+
+# --- kill 只断开经 xgate 转发、且不再被允许的连接 ----------------------------
+status() { srv curl -s -o /dev/null -w '%{http_code}' -X "$1" "$API$2" ${3:+-d "$3"}; }
+backend_up() { if [[ -n $(srv ss -Hltn "sport = :$1") ]]; then echo up; else echo down; fi; }
+
+api POST /v1/allowlist "{\"cidr\":\"$CLI4\"}" >/dev/null
+api POST /v1/allowlist '{"cidr":"0.0.0.0/0","force":true}' >/dev/null
+api POST /v1/allowlist '{"cidr":"::/0","force":true}' >/dev/null
+hold_open any4 $SRV4 $CLI4B
+hold_open any6 "[$SRV6]" "[$CLI6]"
+hold_open kept $SRV4 $CLI4
+srv timeout 60 socat -u TCP:127.0.0.1:8081 - >/dev/null 2>&1 & # 本机直接访问后端，不经过 xgate
+PIDS+=($!)
+sleep 1
+check "open to everyone: all connections established" "1 1 1 1" \
+	echo "$(backend_conns $CLI4B) $(backend_conns $CLI6/128) $(backend_conns $CLI4) $(backend_conns 127.0.0.1)"
+check "kill ::/0" "200" status DELETE '/v1/allowlist/::%2F0?kill=true'
+check "kill ::/0: ipv6 client reset" "closed" hold_closed any6
+check "kill ::/0: ipv4 clients keep their connections" "1 1" echo "$(backend_conns $CLI4B) $(backend_conns $CLI4)"
+check "kill 0.0.0.0/0" "200" status DELETE '/v1/allowlist/0.0.0.0%2F0?kill=true'
+check "kill 0.0.0.0/0: other client reset" "closed" hold_closed any4
+check "kill 0.0.0.0/0: client allowed by another entry stays" "1" backend_conns $CLI4
+check "kill 0.0.0.0/0: local connection to the backend stays" "1" backend_conns 127.0.0.1
+check "kill 0.0.0.0/0: backend still listening" "up" backend_up 8081
+
+api POST /v1/allowlist "{\"cidr\":\"$CLI4B\"}" >/dev/null
+hold_open via $SRV4 $CLI4B 35356
+hold_open direct $SRV4 $CLI4B 8084
+sleep 1
+check "forwarded and direct connection to an open target" "2" backend_conns $CLI4B 8084
+check "kill on an open target" "200" status DELETE "/v1/allowlist/$CLI4B?kill=true"
+check "kill on an open target: forwarded connection reset" "closed" hold_closed via
+check "kill on an open target: direct connection stays" "1" backend_conns $CLI4B 8084
 
 # --- 目标端口由 Docker 发布时，也不能绕过白名单直连 --------------------------
 # Docker 在 prerouting 的 dstnat 优先级把发布的端口转给容器。8083 没有配置在 xgate 里，

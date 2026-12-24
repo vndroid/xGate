@@ -48,8 +48,8 @@ type Server struct {
 const (
 	// defaultMaxQueuedWrites 是同时在执行和排队的写请求上限。
 	defaultMaxQueuedWrites = 16
-	// maxKillRegions 限制 kill 时需要断开的地址区间数。每个区间都要为每条转发、
-	// 每种协议各启动一次 ss / conntrack 子进程。
+	// maxKillRegions 限制 kill 时需要断开的地址区间数。有连接的区间都要为每条转发、
+	// 每种协议各启动一次 conntrack 子进程，每次都会扫描整张 conntrack 表。
 	maxKillRegions = 256
 )
 
@@ -312,7 +312,7 @@ func (s *Server) remove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if kill {
-		res := s.killFlows(r.Context(), regions)
+		res := s.killFlows(r.Context(), p, regions)
 		resp["reset_sockets"] = res.resetSockets
 		resp["killed_connections"] = res.conntrackEntries
 		if len(res.warnings) > 0 {
@@ -350,42 +350,56 @@ func (s *Server) killRegions(ctx context.Context, p netip.Prefix, now time.Time)
 	return cidr.Subtract(p, holes), nil
 }
 
-// killFlows 断开 regions 中已有的连接：
-//  1. 销毁本机后端上的 TCP socket，两端立即收到 RST。此时 conntrack 里的 NAT
-//     映射还在，发给客户端的 RST 会被转换回监听端口，客户端才能识别。
+// killFlows 断开 regions 中经 xgate 转发的已有连接，regions 都在 p 之内且互不重叠：
+//  1. 从 conntrack 找出这些连接在本机后端上的 TCP socket 并销毁，两端立即收到 RST。
+//     此时 NAT 映射还在，发给客户端的 RST 会被转换回监听端口，客户端才能识别。
 //  2. 再删除 conntrack 记录，覆盖 UDP 以及未能销毁的连接，使其后续报文不再被转发。
-func (s *Server) killFlows(ctx context.Context, regions []netip.Prefix) killResult {
+func (s *Server) killFlows(ctx context.Context, p netip.Prefix, regions []netip.Prefix) killResult {
 	var res killResult
-
-	type target struct {
-		peer netip.Prefix
-		port uint16
+	if len(regions) == 0 {
+		return res
 	}
-	done := map[target]bool{}
-	for _, region := range regions {
-		for _, f := range s.Forwards {
-			t := target{region, f.TargetPort}
-			if done[t] || !slices.Contains(f.Protocols, "tcp") {
-				continue
-			}
-			done[t] = true
-			n, err := s.Sockets.Destroy(ctx, region, f.TargetPort)
-			res.resetSockets += n
+
+	var conns []sockets.Conn
+	var stale []conntrack.Flow // 需要删除的 conntrack 记录
+	for _, f := range s.Forwards {
+		for _, proto := range f.Protocols {
+			// 按 p 只列出一次，再对照 regions，没有连接的区间就不用逐个去删。
+			found, err := s.Killer.List(ctx, conntrack.Flow{Src: p, Proto: proto, DPort: f.ListenPort})
 			if err != nil {
 				res.warnings = append(res.warnings, err.Error())
+			}
+			busy := make([]bool, len(regions))
+			for _, c := range found {
+				i := slices.IndexFunc(regions, func(r netip.Prefix) bool { return r.Contains(c.Client) })
+				if i < 0 {
+					continue // 仍被其它条目覆盖
+				}
+				busy[i] = true
+				if proto == "tcp" && !c.Closed {
+					conns = append(conns, c.Socket)
+				}
+			}
+			for i, region := range regions {
+				if busy[i] || err != nil { // 列不出来就全部删一遍
+					stale = append(stale, conntrack.Flow{Src: region, Proto: proto, DPort: f.ListenPort})
+				}
 			}
 		}
 	}
 
-	for _, region := range regions {
-		for _, f := range s.Forwards {
-			for _, proto := range f.Protocols {
-				n, err := s.Killer.Kill(ctx, conntrack.Flow{Src: region, Proto: proto, DPort: f.ListenPort})
-				res.conntrackEntries += n
-				if err != nil {
-					res.errs = append(res.errs, err.Error())
-				}
-			}
+	if len(conns) > 0 {
+		n, err := s.Sockets.Destroy(ctx, conns)
+		res.resetSockets = n
+		if err != nil {
+			res.warnings = append(res.warnings, err.Error())
+		}
+	}
+	for _, flow := range stale {
+		n, err := s.Killer.Kill(ctx, flow)
+		res.conntrackEntries += n
+		if err != nil {
+			res.errs = append(res.errs, err.Error())
 		}
 	}
 	return res

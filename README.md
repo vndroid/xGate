@@ -140,7 +140,7 @@ ssh -N -L 7070:127.0.0.1:7070 user@server
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `POST` | `/v1/allowlist` | 新增或更新 |
-| `DELETE` | `/v1/allowlist/{cidr}` | 删除；加 `?kill=true` 同时断开已有连接 |
+| `DELETE` | `/v1/allowlist/{cidr}` | 删除；加 `?kill=true` 同时[断开已有连接](#删除时断开已有连接killtrue) |
 | `GET` | `/v1/allowlist` | 列出有效条目 |
 | `POST` | `/v1/allowlist:sync` | 立即与内核对账 |
 | `GET` | `/v1/audit?limit=100` | 最近的审计记录（add / update / delete / expire），`limit` 取 1–1000 |
@@ -238,8 +238,10 @@ curl -s -H "Authorization: Bearer $(cat /etc/xgate/token)" https://server:7070/v
 
 不带 kill 时，删除只会拦截新连接；已建立的连接靠 conntrack 里的 NAT 映射继续工作。带上 kill 后：
 
-1. 先用 `ss -K` 销毁本机后端上来自这些地址的 TCP socket，内核会向客户端和后端**各发一个 RST**，空闲连接也会立即断开。这一步必须在清理 conntrack 之前做，RST 才能被转换回监听端口、被客户端识别。
+1. 先从 conntrack 找出这个网段内经 xgate 转发的 TCP 连接，用 `ss -K` 销毁它们在本机后端上的 socket，内核会向客户端和后端**各发一个 RST**，空闲连接也会立即断开。这一步必须在清理 conntrack 之前做，RST 才能被转换回监听端口、被客户端识别。
 2. 再清理 conntrack 记录，覆盖 UDP 和剩余连接，使它们的后续报文不再被转发。UDP 没有连接的概念，后端程序本身不会收到通知。
+
+只会断开经 xgate 转发、且来源不再被任何条目允许的连接。仍被其它条目覆盖的客户端、本机访问后端的连接，以及 `protect_target: false` 时的直连都不受影响。
 
 响应中的 `reset_sockets` 是被重置的 TCP 连接数，`killed_connections` 是被删除的 conntrack 记录数。如果内核没有开启 `CONFIG_INET_DIAG_DESTROY`，第 1 步不会生效：连接只会停止转发，两端不会收到通知，响应里会带上 `warnings`。
 

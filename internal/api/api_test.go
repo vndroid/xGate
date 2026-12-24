@@ -21,6 +21,7 @@ import (
 	"github.com/vndroid/xGate/internal/conntrack"
 	"github.com/vndroid/xGate/internal/nft"
 	"github.com/vndroid/xGate/internal/reconcile"
+	"github.com/vndroid/xGate/internal/sockets"
 	"github.com/vndroid/xGate/internal/store"
 )
 
@@ -47,20 +48,75 @@ func (f *fakeNFT) Apply(_ context.Context, s string) error {
 
 // fakeKiller 同时实现 conntrack.Killer 和 sockets.Destroyer，按调用顺序记录到 calls。
 type fakeKiller struct {
-	flows      []conntrack.Flow
+	mu         sync.Mutex
+	conns      []conntrack.Conn // 当前的 TCP 连接，删除 conntrack 记录后消失
+	udp        []conntrack.Conn
 	calls      []string
+	listErr    error
 	destroyErr error
 }
 
-func (k *fakeKiller) Kill(_ context.Context, f conntrack.Flow) (int, error) {
-	k.flows = append(k.flows, f)
-	k.calls = append(k.calls, fmt.Sprintf("conntrack %s %s %d", f.Src, f.Proto, f.DPort))
-	return 1, nil
+func (k *fakeKiller) flows(proto string) *[]conntrack.Conn {
+	if proto == "udp" {
+		return &k.udp
+	}
+	return &k.conns
 }
 
-func (k *fakeKiller) Destroy(_ context.Context, peer netip.Prefix, port uint16) (int, error) {
-	k.calls = append(k.calls, fmt.Sprintf("destroy %s %d", peer, port))
-	return 3, k.destroyErr
+func (k *fakeKiller) List(_ context.Context, f conntrack.Flow) ([]conntrack.Conn, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.calls = append(k.calls, fmt.Sprintf("list %s %s %d", f.Src, f.Proto, f.DPort))
+	if k.listErr != nil {
+		return nil, k.listErr
+	}
+	var out []conntrack.Conn
+	for _, c := range *k.flows(f.Proto) {
+		if f.Src.Contains(c.Client) {
+			out = append(out, c)
+		}
+	}
+	return out, nil
+}
+
+func (k *fakeKiller) Kill(_ context.Context, f conntrack.Flow) (int, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.calls = append(k.calls, fmt.Sprintf("conntrack %s %s %d", f.Src, f.Proto, f.DPort))
+	flows := k.flows(f.Proto)
+	before := len(*flows)
+	*flows = slices.DeleteFunc(*flows, func(c conntrack.Conn) bool { return f.Src.Contains(c.Client) })
+	return before - len(*flows), nil
+}
+
+func (k *fakeKiller) Destroy(_ context.Context, conns []sockets.Conn) (int, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	call := "destroy"
+	for _, c := range conns {
+		call += " " + c.Peer.String()
+	}
+	k.calls = append(k.calls, call)
+	return len(conns), k.destroyErr
+}
+
+// take 返回并清空到目前为止的调用记录。
+func (k *fakeKiller) take() []string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	calls := k.calls
+	k.calls = nil
+	return calls
+}
+
+// flowsFrom 返回来自这些客户端地址的 conntrack 记录。
+func flowsFrom(peers ...string) []conntrack.Conn {
+	var out []conntrack.Conn
+	for _, peer := range peers {
+		p := netip.MustParseAddrPort(peer)
+		out = append(out, conntrack.Conn{Client: p.Addr(), Socket: sockets.Conn{Local: netip.MustParseAddrPort("10.9.9.9:8080"), Peer: p}})
+	}
+	return out
 }
 
 type env struct {
@@ -180,44 +236,58 @@ func TestDeleteKillsOnlyUncoveredFlows(t *testing.T) {
 	e := setup(t, "")
 	e.do(t, "POST", "/v1/allowlist", `{"cidr":"10.0.0.0/24"}`)
 	e.do(t, "POST", "/v1/allowlist", `{"cidr":"10.0.0.128/25"}`)
+	e.killer.conns = flowsFrom("10.0.0.5:5000", "10.0.0.6:5001", "10.0.0.7:5002", "10.0.0.200:5003")
+	e.killer.conns[2].Closed = true
+	e.killer.udp = flowsFrom("10.0.0.5:6000", "10.0.0.201:6001")
 
 	code, out := e.do(t, "DELETE", "/v1/allowlist/10.0.0.0%2F24?kill=true", "")
-	if code != 200 || out["killed_connections"].(float64) != 2 || out["reset_sockets"].(float64) != 3 || out["warnings"] != nil {
+	if code != 200 || out["killed_connections"].(float64) != 4 || out["reset_sockets"].(float64) != 2 || out["warnings"] != nil {
 		t.Fatalf("delete: %d %v", code, out)
 	}
 	// 先销毁后端 socket（此时 NAT 映射还在，RST 才能回到客户端），再清 conntrack。
-	wantCalls := []string{
-		"destroy 10.0.0.0/25 8080",
+	// 10.0.0.128/25 仍在白名单中，只能清理 10.0.0.0/25 上的连接；已经关闭的连接没有 socket 可断。
+	want := []string{
+		"list 10.0.0.0/24 tcp 35353",
+		"list 10.0.0.0/24 udp 35353",
+		"destroy 10.0.0.5:5000 10.0.0.6:5001",
 		"conntrack 10.0.0.0/25 tcp 35353",
 		"conntrack 10.0.0.0/25 udp 35353",
 	}
-	if !slices.Equal(e.killer.calls, wantCalls) {
-		t.Errorf("calls = %q, want %q", e.killer.calls, wantCalls)
-	}
-	// 10.0.0.128/25 仍在白名单中，只能清理 10.0.0.0/25 上的连接（tcp、udp 各一次）。
-	want := []conntrack.Flow{
-		{Src: mustPrefix("10.0.0.0/25"), Proto: "tcp", DPort: 35353},
-		{Src: mustPrefix("10.0.0.0/25"), Proto: "udp", DPort: 35353},
-	}
-	if len(e.killer.flows) != 2 || e.killer.flows[0] != want[0] || e.killer.flows[1] != want[1] {
-		t.Errorf("killed flows = %+v", e.killer.flows)
+	if calls := e.killer.take(); !slices.Equal(calls, want) {
+		t.Errorf("calls = %q, want %q", calls, want)
 	}
 
-	e.killer.flows, e.killer.calls = nil, nil
 	e.do(t, "POST", "/v1/allowlist", `{"cidr":"10.0.0.0/24"}`)
 	e.do(t, "DELETE", "/v1/allowlist/10.0.0.128%2F25?kill=1", "")
-	if len(e.killer.calls) != 0 {
-		t.Errorf("fully covered prefix should not kill flows: %q", e.killer.calls)
+	if calls := e.killer.take(); len(calls) != 0 {
+		t.Errorf("fully covered prefix should not kill flows: %q", calls)
+	}
+}
+
+// 删除很宽的网段时会剩下很多区间，只有确实存在连接的才需要清理。
+func TestDeleteKillSkipsRegionsWithoutFlows(t *testing.T) {
+	e := setup(t, "")
+	e.do(t, "POST", "/v1/allowlist", `{"cidr":"0.0.0.0/0","force":true}`)
+	e.do(t, "POST", "/v1/allowlist", `{"cidr":"198.51.100.7"}`)
+	e.killer.conns = flowsFrom("10.0.0.5:5000", "198.51.100.7:5001")
+	code, out := e.do(t, "DELETE", "/v1/allowlist/0.0.0.0%2F0?kill=true", "")
+	if code != http.StatusOK || out["killed_connections"].(float64) != 1 {
+		t.Fatalf("delete: %d %v", code, out)
+	}
+	want := []string{"list 0.0.0.0/0 tcp 35353", "list 0.0.0.0/0 udp 35353", "destroy 10.0.0.5:5000", "conntrack 0.0.0.0/1 tcp 35353"}
+	if calls := e.killer.take(); !slices.Equal(calls, want) {
+		t.Errorf("calls = %q, want %q", calls, want)
 	}
 }
 
 func TestDeleteKillWithoutSocketDestroy(t *testing.T) {
 	e := setup(t, "")
-	e.killer.destroyErr = errors.New("2 tcp sockets were not destroyed")
+	e.killer.conns = flowsFrom("10.0.0.5:5000")
+	e.killer.destroyErr = errors.New("1 tcp sockets were not destroyed")
 	e.do(t, "POST", "/v1/allowlist", `{"cidr":"10.0.0.0/24"}`)
 	// 内核不支持销毁 socket 时仍清理 conntrack，返回 200 并带上警告。
 	code, out := e.do(t, "DELETE", "/v1/allowlist/10.0.0.0%2F24?kill=true", "")
-	if code != 200 || out["killed_connections"].(float64) != 2 {
+	if code != 200 || out["killed_connections"].(float64) != 1 {
 		t.Fatalf("delete: %d %v", code, out)
 	}
 	if w, _ := out["warnings"].([]any); len(w) != 1 || !strings.Contains(w[0].(string), "not destroyed") {
@@ -228,10 +298,26 @@ func TestDeleteKillWithoutSocketDestroy(t *testing.T) {
 func TestDeleteKillUDPOnlySkipsSocketDestroy(t *testing.T) {
 	e := setup(t, "")
 	e.srvHandler.Forwards = []config.Forward{{Name: "dns", ListenPort: 5353, TargetPort: 53, Protocols: []string{"udp"}}}
+	e.killer.udp = flowsFrom("10.0.0.5:5000")
 	e.do(t, "POST", "/v1/allowlist", `{"cidr":"10.0.0.0/24"}`)
 	e.do(t, "DELETE", "/v1/allowlist/10.0.0.0%2F24?kill=true", "")
-	if want := []string{"conntrack 10.0.0.0/24 udp 5353"}; !slices.Equal(e.killer.calls, want) {
-		t.Errorf("calls = %q, want %q", e.killer.calls, want)
+	if calls, want := e.killer.take(), []string{"list 10.0.0.0/24 udp 5353", "conntrack 10.0.0.0/24 udp 5353"}; !slices.Equal(calls, want) {
+		t.Errorf("calls = %q, want %q", calls, want)
+	}
+}
+
+// 查不到连接时无法重置，但仍要清理 conntrack，并把没做到的部分告诉调用方。
+func TestDeleteKillWhenListingFails(t *testing.T) {
+	e := setup(t, "")
+	e.killer.listErr = errors.New("conntrack -L failed")
+	e.do(t, "POST", "/v1/allowlist", `{"cidr":"10.0.0.0/24"}`)
+	code, out := e.do(t, "DELETE", "/v1/allowlist/10.0.0.0%2F24?kill=true", "")
+	if w, _ := out["warnings"].([]any); code != http.StatusOK || len(w) != 2 || !strings.Contains(w[0].(string), "conntrack -L failed") {
+		t.Errorf("delete: %d %v", code, out)
+	}
+	want := []string{"list 10.0.0.0/24 tcp 35353", "list 10.0.0.0/24 udp 35353", "conntrack 10.0.0.0/24 tcp 35353", "conntrack 10.0.0.0/24 udp 35353"}
+	if calls := e.killer.take(); !slices.Equal(calls, want) {
+		t.Errorf("calls = %q, want %q", calls, want)
 	}
 }
 
@@ -270,8 +356,6 @@ func TestSyncFailureReported(t *testing.T) {
 		t.Errorf("entry should be persisted despite sync failure: %v", out)
 	}
 }
-
-func mustPrefix(s string) netip.Prefix { return netip.MustParsePrefix(s) }
 
 func TestTimesAreUTC(t *testing.T) {
 	e := setup(t, "")
@@ -387,8 +471,8 @@ func TestKillRegionLimit(t *testing.T) {
 	if code != http.StatusBadRequest || !strings.Contains(out["error"].(string), "limit 256") {
 		t.Fatalf("delete with kill: %d %v, want 400", code, out)
 	}
-	if len(e.killer.calls) != 0 {
-		t.Errorf("no process should be started: %q", e.killer.calls)
+	if calls := e.killer.take(); len(calls) != 0 {
+		t.Errorf("no process should be started: %q", calls)
 	}
 	// 被拒绝时不能删除条目；不带 kill 可以正常删除。
 	if code, _ := e.do(t, "DELETE", "/v1/allowlist/10.0.0.0%2F16", ""); code != http.StatusOK {

@@ -193,6 +193,17 @@ for kind in idle active; do
 	wait "${BG[kill_$kind]}"
 done
 
+log "open to everyone, then delete 0.0.0.0/0 with kill=true: sshd must keep listening"
+api POST /v1/allowlist "{\"cidr\":\"$CLI_IP\"}" >/dev/null
+api POST /v1/allowlist '{"cidr":"0.0.0.0/0","ttl":"1h","force":true}' >/dev/null
+bg_session everyone $CLI2 2222 "${NO_ALIVE[@]}" -- "sleep 120"
+sleep 3
+api DELETE '/v1/allowlist/0.0.0.0%2F0?kill=true' >/dev/null
+check "other client disconnected within 3s" "ended" ended_within everyone 3
+check "sshd still accepts the allowlisted client" "ok" ssh_to $CLI 2222 -- echo ok
+wait "${BG[everyone]}"
+api DELETE "/v1/allowlist/$CLI_IP%2F32" >/dev/null
+
 log "ttl: entry expires while a session is open"
 api POST /v1/allowlist "{\"cidr\":\"$CLI_IP\",\"ttl\":\"15s\"}" >/dev/null
 bg_session ttl $CLI 2222 -o ServerAliveInterval=5 -- "$(loop_cmd 8 5)"
